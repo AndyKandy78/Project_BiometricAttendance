@@ -1,0 +1,35 @@
+2026-12-06 23:16:29,400 [INFO] db: Applied database schema v1 at C:\Users\Dr Birja B. Shankar\OneDrive\Documents\Project_BiometricAttendance\attendance.db
+2026-12-06 23:16:29,436 [INFO] __main__: Startup maintenance: {'backup_created': 'C:\\Users\\Dr Birja B. Shankar\\OneDrive\\Documents\\Project_BiometricAttendance\\backups\\attendance_20261206_231629.db', 'photos_purged': 0, 'auto_report': None}
+2026-12-06 23:33:56,225 [INFO] __main__: Startup maintenance: {'backup_created': None, 'photos_purged': 0, 'auto_report': None}
+2026-12-06 23:37:07,038 [INFO] __main__: Startup maintenance: {'backup_created': None, 'photos_purged': 0, 'auto_report': None}
+2026-12-06 23:37:42,237 [ERROR] __main__: Unhandled UI exception
+Traceback (most recent call last):
+  File "C:\Users\Dr Birja B. Shankar\AppData\Local\Programs\Python\Python314\Lib\tkinter\__init__.py", line 2093, in __call__
+    return self.func(*args)
+           ~~~~~~~~~^^^^^^^
+  File "C:\Users\Dr Birja B. Shankar\OneDrive\Documents\Project_BiometricAttendance\ui_kiosk.py", line 258, in _on_admin_click
+    self.open_admin_cb()
+    ~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\Dr Birja B. Shankar\OneDrive\Documents\Project_BiometricAttendance\main.py", line 121, in open_admin
+    adm = AdminWindow(root, base_dir, db, settings, attendance_svc, face_engine, gallery, camera)
+  File "C:\Users\Dr Birja B. Shankar\OneDrive\Documents\Project_BiometricAttendance\ui_admin.py", line 219, in __init__
+    self._build_photos_tab()
+    ~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\Dr Birja B. Shankar\OneDrive\Documents\Project_BiometricAttendance\ui_admin.py", line 609, in _build_photos_tab
+    self.pr_tree = ttk.Treeview(body, columns=cols, show="headings", width=500)
+                   ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Dr Birja B. Shankar\AppData\Local\Programs\Python\Python314\Lib\tkinter\ttk.py", line 1189, in __init__
+    Widget.__init__(self, master, "ttk::treeview", kw)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Dr Birja B. Shankar\AppData\Local\Programs\Python\Python314\Lib\tkinter\ttk.py", line 536, in __init__
+    tkinter.Widget.__init__(self, master, widgetname, kw=kw)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Dr Birja B. Shankar\AppData\Local\Programs\Python\Python314\Lib\tkinter\__init__.py", line 2805, in __init__
+    self.tk.call(
+    ~~~~~~~~~~~~^
+        (widgetName, self._w) + extra + self._options(cnf))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_tkinter.TclError: unknown option "-width"
+2026-12-06 23:38:40,529 [INFO] __main__: Shutting down application...
+2026-12-06 23:38:45,551 [INFO] __main__: Startup maintenance: {'backup_created': None, 'photos_purged': 0, 'auto_report': None}
+2026-12-06 23:40:50,744 [INFO] __main__: Shutting down application...
