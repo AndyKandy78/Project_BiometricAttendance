@@ -31,6 +31,16 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "auto_monthly_report": "1",
     "last_auto_backup_date": "",
     "last_auto_report_ym": "",
+    "last_emailed_report_ym": "",
+    "last_emailed_emp_reports_ym": "",
+    "email_reports_enabled": "0",
+    "email_employee_reports_enabled": "0",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": "587",
+    "smtp_user": "",
+    "smtp_password": "",
+    "admin_email": "",
+    "last_seen_timestamp": "",
     "admin_password_hash": "",
 }
 

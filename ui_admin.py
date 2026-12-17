@@ -17,6 +17,7 @@ from PIL import Image, ImageTk
 from attendance import LEAVE_TYPES, WEEKDAYS, AttendanceService
 from camera import CameraWorker
 from db import Database, is_system_clock_suspicious
+from emailer import send_test_email
 from face import FaceEngine, FaceGallery, save_enrolment_data
 from settings import LockoutState, SettingsManager
 
@@ -179,20 +180,32 @@ class AdminWindow(tk.Toplevel):
         self.grab_set()
 
         # Clock sanity warning
-        suspicious, latest = is_system_clock_suspicious(self.db)
-        if suspicious:
-            warn = tk.Label(
-                self,
+        suspicious_date, latest_date = is_system_clock_suspicious(self.db)
+        rolled_back, wm = self.svc.check_clock_rollback()
+        if suspicious_date or rolled_back:
+            ref_txt = wm if rolled_back else latest_date
+            self._clock_warn_bar = tk.Frame(self, bg="#FEE2E2")
+            self._clock_warn_bar.pack(fill=tk.X)
+            tk.Label(
+                self._clock_warn_bar,
                 text=(
-                    f"WARNING: PC system date ({date.today().isoformat()}) is earlier than the latest "
-                    f"database record ({latest}). Please check the Windows clock!"
+                    f"WARNING: PC system clock ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}) is earlier than "
+                    f"the latest recorded time ({ref_txt}). Check Windows clock!"
                 ),
                 bg="#FEE2E2",
                 fg="#991B1B",
                 font=("Segoe UI", 10, "bold"),
                 pady=6,
-            )
-            warn.pack(fill=tk.X)
+            ).pack(side=tk.LEFT, padx=10)
+            tk.Button(
+                self._clock_warn_bar,
+                text="Reset Clock Check",
+                bg="#991B1B",
+                fg="white",
+                relief=tk.FLAT,
+                padx=10,
+                command=self._reset_clock_check,
+            ).pack(side=tk.RIGHT, padx=10, pady=4)
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
@@ -235,19 +248,20 @@ class AdminWindow(tk.Toplevel):
         tk.Button(top, text="Enrol Face (Webcam)", bg="#1D4ED8", fg="white", command=self._enrol_selected).pack(side=tk.LEFT, padx=10)
         tk.Button(top, text="Delete Biometric Data", fg="#B91C1C", command=self._delete_biometrics).pack(side=tk.RIGHT, padx=4)
 
-        cols = ("id", "code", "name", "phone", "joined", "shifts", "off", "consent", "enrolled", "active")
+        cols = ("id", "code", "name", "phone", "email", "joined", "shifts", "off", "consent", "enrolled", "active")
         self.emp_tree = ttk.Treeview(self.tab_emp, columns=cols, show="headings")
         headers = {
-            "id": ("ID", 45),
-            "code": ("Code", 80),
-            "name": ("Name", 170),
-            "phone": ("Phone", 110),
-            "joined": ("Joined", 95),
-            "shifts": ("Shifts", 80),
-            "off": ("Weekly Off", 95),
-            "consent": ("Consent", 110),
-            "enrolled": ("Face Frames", 90),
-            "active": ("Status", 80),
+            "id": ("ID", 40),
+            "code": ("Code", 75),
+            "name": ("Name", 150),
+            "phone": ("Phone", 95),
+            "email": ("Email", 145),
+            "joined": ("Joined", 85),
+            "shifts": ("Shifts", 70),
+            "off": ("Weekly Off", 85),
+            "consent": ("Consent", 100),
+            "enrolled": ("Face Frames", 80),
+            "active": ("Status", 70),
         }
         for c, (txt, w) in headers.items():
             self.emp_tree.heading(c, text=txt)
@@ -275,6 +289,7 @@ class AdminWindow(tk.Toplevel):
                     e["emp_code"] or "",
                     e["name"],
                     e["phone"] or "",
+                    e.get("email") or "",
                     e["joining_date"],
                     e["assigned_shifts"],
                     e["weekly_off"] or "None",
@@ -943,11 +958,51 @@ class AdminWindow(tk.Toplevel):
 
         # Right column: Security & Backup
         right = ttk.LabelFrame(container, text="Security & Database Backups")
-        right.grid(row=0, column=2, rowspan=10, sticky="n", padx=28, pady=4)
+        right.grid(row=0, column=2, rowspan=5, sticky="new", padx=28, pady=4)
 
-        tk.Button(right, text="Change Admin Password", width=24, command=self._change_password).pack(padx=14, pady=8)
-        tk.Button(right, text="Backup Database Now", width=24, command=self._backup_now).pack(padx=14, pady=8)
-        tk.Button(right, text="Restore from Backup...", width=24, fg="#B91C1C", command=self._restore_backup).pack(padx=14, pady=8)
+        tk.Button(right, text="Change Admin Password", width=24, command=self._change_password).pack(padx=14, pady=6)
+        tk.Button(right, text="Backup Database Now", width=24, command=self._backup_now).pack(padx=14, pady=6)
+        tk.Button(right, text="Restore from Backup...", width=24, fg="#B91C1C", command=self._restore_backup).pack(padx=14, pady=6)
+
+        # Right column (below): Monthly Email Report (Gmail / SMTP)
+        email_box = ttk.LabelFrame(container, text="Monthly Email Report (Gmail / SMTP)")
+        email_box.grid(row=5, column=2, rowspan=10, sticky="new", padx=28, pady=(12, 4))
+
+        self.set_email_enabled_var = tk.BooleanVar(value=self.settings.get_bool("email_reports_enabled", False))
+        tk.Checkbutton(
+            email_box,
+            text="Email .xlsx report to Admin on 1st",
+            variable=self.set_email_enabled_var,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(6, 2))
+
+        self.set_emp_email_enabled_var = tk.BooleanVar(
+            value=self.settings.get_bool("email_employee_reports_enabled", False)
+        )
+        tk.Checkbutton(
+            email_box,
+            text="Email individual report to each employee on 1st",
+            variable=self.set_emp_email_enabled_var,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 4))
+
+        email_fields = [
+            ("admin_email", "Admin Email (To):", False),
+            ("smtp_user", "Sender Gmail:", False),
+            ("smtp_password", "App Password:", True),
+            ("smtp_host", "SMTP Server:", False),
+            ("smtp_port", "SMTP Port:", False),
+        ]
+        for r_idx, (key, lbl, is_secret) in enumerate(email_fields, start=2):
+            tk.Label(email_box, text=lbl).grid(row=r_idx, column=0, sticky="e", padx=6, pady=3)
+            ent = tk.Entry(email_box, width=24, show="*" if is_secret else "")
+            ent.insert(0, self.settings.get(key))
+            ent.grid(row=r_idx, column=1, sticky="w", padx=6, pady=3)
+            self._set_entries[key] = ent
+
+        tk.Button(
+            email_box,
+            text="Send Test Email",
+            command=self._send_test_email_clicked,
+        ).grid(row=len(email_fields) + 2, column=1, sticky="w", padx=6, pady=(6, 8))
 
     def _save_settings(self) -> None:
         old_cam = self.settings.get_int("camera_index", 0)
@@ -955,11 +1010,29 @@ class AdminWindow(tk.Toplevel):
             self.settings.set(key, ent.get().strip())
         self.settings.set("liveness_enabled", self.set_liveness_var.get())
         self.settings.set("auto_monthly_report", self.set_autorep_var.get())
+        self.settings.set("email_reports_enabled", self.set_email_enabled_var.get())
+        self.settings.set("email_employee_reports_enabled", self.set_emp_email_enabled_var.get())
 
         new_cam = self.settings.get_int("camera_index", 0)
         if new_cam != old_cam:
             self.camera.switch_camera(new_cam)
         messagebox.showinfo("Saved", "Settings updated.", parent=self)
+
+    def _send_test_email_clicked(self) -> None:
+        for key, ent in self._set_entries.items():
+            self.settings.set(key, ent.get().strip())
+        self.settings.set("email_reports_enabled", self.set_email_enabled_var.get())
+        self.settings.set("email_employee_reports_enabled", self.set_emp_email_enabled_var.get())
+        try:
+            send_test_email(self.settings)
+            messagebox.showinfo("Success", "Test email sent! Check your Admin inbox.", parent=self)
+        except Exception as exc:
+            messagebox.showerror(
+                "Email Failed",
+                f"Could not send test email:\n{exc}\n\n"
+                "Tip: For Gmail, use a 16-character Google App Password (not your regular Gmail password).",
+                parent=self,
+            )
 
     def _change_password(self) -> None:
         dlg = _SetPasswordDialog(self, self.settings, first_run=False)
@@ -1003,6 +1076,20 @@ class AdminWindow(tk.Toplevel):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _reset_clock_check(self) -> None:
+        reason = simpledialog.askstring(
+            "Reset Clock Check",
+            "Only reset this after fixing the Windows date and time.\nEnter reason:",
+            parent=self,
+        )
+        if not reason:
+            return
+        self.svc.reset_clock_watermark(reason)
+        if hasattr(self, "_clock_warn_bar"):
+            self._clock_warn_bar.destroy()
+        self._refresh_audit_log()
+        messagebox.showinfo("Reset", "Clock watermark reset to current PC time.", parent=self)
+
     def _refresh_employee_combos(self) -> None:
         emps = self.svc.list_employees(active_only=True)
         items = [f"{e['id']}: {e['name']}" for e in emps]
@@ -1034,7 +1121,7 @@ class _EmployeeFormDialog(tk.Toplevel):
         self.emp = emp
         self.saved = False
         self.title("Edit Staff" if emp else "Add Staff")
-        self.geometry("420x400")
+        self.geometry("420x440")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -1054,34 +1141,39 @@ class _EmployeeFormDialog(tk.Toplevel):
         self.e_phone = tk.Entry(f, width=28)
         self.e_phone.grid(row=2, column=1, pady=5)
 
-        tk.Label(f, text="Joining Date (YYYY-MM-DD):").grid(row=3, column=0, sticky="e", pady=5)
+        tk.Label(f, text="Email:").grid(row=3, column=0, sticky="e", pady=5)
+        self.e_email = tk.Entry(f, width=28)
+        self.e_email.grid(row=3, column=1, pady=5)
+
+        tk.Label(f, text="Joining Date (YYYY-MM-DD):").grid(row=4, column=0, sticky="e", pady=5)
         self.e_join = tk.Entry(f, width=28)
         self.e_join.insert(0, date.today().isoformat())
-        self.e_join.grid(row=3, column=1, pady=5)
+        self.e_join.grid(row=4, column=1, pady=5)
 
-        tk.Label(f, text="Assigned Shifts:").grid(row=4, column=0, sticky="e", pady=5)
+        tk.Label(f, text="Assigned Shifts:").grid(row=5, column=0, sticky="e", pady=5)
         self.cb_shifts = ttk.Combobox(f, values=["Both", "Morning", "Evening"], state="readonly", width=25)
         self.cb_shifts.set("Both")
-        self.cb_shifts.grid(row=4, column=1, pady=5)
+        self.cb_shifts.grid(row=5, column=1, pady=5)
 
-        tk.Label(f, text="Weekly Off:").grid(row=5, column=0, sticky="e", pady=5)
+        tk.Label(f, text="Weekly Off:").grid(row=6, column=0, sticky="e", pady=5)
         self.cb_off = ttk.Combobox(f, values=["None"] + WEEKDAYS, state="readonly", width=25)
         self.cb_off.set("None")
-        self.cb_off.grid(row=5, column=1, pady=5)
+        self.cb_off.grid(row=6, column=1, pady=5)
 
         self.var_consent = tk.BooleanVar(value=False)
         tk.Checkbutton(f, text="Biometric Consent Recorded (DPDP Act)", variable=self.var_consent).grid(
-            row=6, column=0, columnspan=2, sticky="w", pady=(10, 2)
+            row=7, column=0, columnspan=2, sticky="w", pady=(10, 2)
         )
-        tk.Label(f, text="Consent Date (YYYY-MM-DD):").grid(row=7, column=0, sticky="e", pady=5)
+        tk.Label(f, text="Consent Date (YYYY-MM-DD):").grid(row=8, column=0, sticky="e", pady=5)
         self.e_cdate = tk.Entry(f, width=28)
         self.e_cdate.insert(0, date.today().isoformat())
-        self.e_cdate.grid(row=7, column=1, pady=5)
+        self.e_cdate.grid(row=8, column=1, pady=5)
 
         if emp:
             self.e_name.insert(0, emp["name"])
             self.e_code.insert(0, emp["emp_code"] or "")
             self.e_phone.insert(0, emp["phone"] or "")
+            self.e_email.insert(0, emp.get("email") or "")
             self.e_join.delete(0, tk.END)
             self.e_join.insert(0, emp["joining_date"])
             self.cb_shifts.set(emp["assigned_shifts"])
@@ -1113,6 +1205,7 @@ class _EmployeeFormDialog(tk.Toplevel):
                     self.e_code.get(),
                     self.var_consent.get(),
                     self.e_cdate.get().strip(),
+                    email=self.e_email.get(),
                 )
             else:
                 self.svc.add_employee(
@@ -1124,6 +1217,7 @@ class _EmployeeFormDialog(tk.Toplevel):
                     self.e_code.get(),
                     self.var_consent.get(),
                     self.e_cdate.get().strip(),
+                    email=self.e_email.get(),
                 )
         except Exception as exc:
             messagebox.showerror("Error", str(exc), parent=self)

@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS employees (
     emp_code        TEXT UNIQUE,
     name            TEXT NOT NULL,
     phone           TEXT DEFAULT '',
+    email           TEXT DEFAULT '',
     joining_date    TEXT NOT NULL,          -- YYYY-MM-DD
     assigned_shifts TEXT NOT NULL DEFAULT 'Both', -- 'Morning' | 'Evening' | 'Both'
     weekly_off      TEXT DEFAULT '',        -- '' or 'Monday'..'Sunday'
@@ -157,6 +158,12 @@ class Database:
                     (1, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                 )
                 logger.info("Applied database schema v1 at %s", self.db_path)
+
+            # Safe column migration for existing databases
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(employees)").fetchall()}
+            if "email" not in cols:
+                conn.execute("ALTER TABLE employees ADD COLUMN email TEXT DEFAULT ''")
+                logger.info("Migrated employees table: added email column")
 
     def query_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self.transaction() as conn:

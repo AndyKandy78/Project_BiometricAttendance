@@ -7,6 +7,7 @@ import csv
 import json
 import logging
 import shutil
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -17,6 +18,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from db import Database
+from emailer import send_employee_report_email, send_monthly_report_email
 from settings import SettingsManager
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,7 @@ WEEKDAYS = [
 ]
 
 LEAVE_TYPES = ["Casual", "Sick", "Earned", "Unpaid", "Other"]
+CLOCK_ROLLBACK_TOLERANCE_SECONDS = 60
 
 
 def parse_hhmm(hhmm: str) -> int:
@@ -58,6 +61,7 @@ class PunchDecision:
     action: str  # 'CHECK IN' | 'CHECK OUT' | 'BLOCKED'
     shift: str   # 'Morning' | 'Evening'
     message: str = ""
+    clock_rollback: bool = False
 
 
 @dataclass
@@ -129,6 +133,7 @@ class AttendanceService:
         emp_code: str = "",
         consent_given: bool = False,
         consent_date: str = "",
+        email: str = "",
     ) -> int:
         name = name.strip()
         if not name:
@@ -145,14 +150,15 @@ class AttendanceService:
         emp_id = self.db.execute(
             """
             INSERT INTO employees(
-                emp_code, name, phone, joining_date, assigned_shifts,
+                emp_code, name, phone, email, joining_date, assigned_shifts,
                 weekly_off, consent_given, consent_date, active, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
             (
                 code,
                 name,
                 phone.strip(),
+                email.strip(),
                 joining_date,
                 assigned_shifts,
                 weekly_off,
@@ -180,6 +186,7 @@ class AttendanceService:
         emp_code: str,
         consent_given: bool,
         consent_date: str,
+        email: str = "",
     ) -> None:
         name = name.strip()
         if not name:
@@ -191,7 +198,7 @@ class AttendanceService:
         self.db.execute(
             """
             UPDATE employees
-            SET emp_code = ?, name = ?, phone = ?, joining_date = ?,
+            SET emp_code = ?, name = ?, phone = ?, email = ?, joining_date = ?,
                 assigned_shifts = ?, weekly_off = ?, consent_given = ?,
                 consent_date = ?, updated_at = ?
             WHERE id = ?
@@ -200,6 +207,7 @@ class AttendanceService:
                 emp_code.strip() or f"UEC{emp_id:03d}",
                 name,
                 phone.strip(),
+                email.strip(),
                 joining_date,
                 assigned_shifts,
                 weekly_off,
@@ -332,6 +340,61 @@ class AttendanceService:
     def mark_cooldown(self, emp_id: int, now_monotonic: float | None = None) -> None:
         self._cooldown_cache[emp_id] = time.monotonic() if now_monotonic is None else now_monotonic
 
+    # ------------------------------------------------------------------
+    # Anti-tamper system clock watermark
+    # ------------------------------------------------------------------
+
+    def get_clock_watermark(self) -> str | None:
+        """Return the latest trusted timestamp ('YYYY-MM-DD HH:MM:SS') seen by the app."""
+        saved = self.settings.get("last_seen_timestamp", "").strip()
+        row = self.db.query_one("SELECT MAX(updated_at) AS latest FROM attendance")
+        att_latest = row["latest"] if row and row["latest"] else ""
+        candidates = [c for c in (saved, att_latest) if c]
+        return max(candidates) if candidates else None
+
+    def check_clock_rollback(self, now_dt: datetime | None = None) -> tuple[bool, str | None]:
+        """Return (True, watermark) if now_dt is behind the watermark by more than tolerance."""
+        now_dt = now_dt or datetime.now()
+        watermark = self.get_clock_watermark()
+        if not watermark:
+            return False, None
+        try:
+            wm_dt = datetime.strptime(watermark, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return False, watermark
+        if now_dt < wm_dt - timedelta(seconds=CLOCK_ROLLBACK_TOLERANCE_SECONDS):
+            return True, watermark
+        return False, watermark
+
+    def record_clock_heartbeat(self, now_dt: datetime | None = None) -> bool:
+        """Advance last_seen_timestamp forward; never move it backward. Returns False on rollback."""
+        now_dt = now_dt or datetime.now()
+        rolled_back, watermark = self.check_clock_rollback(now_dt)
+        if rolled_back:
+            return False
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        if not watermark or now_str > watermark:
+            self.settings.set("last_seen_timestamp", now_str)
+        return True
+
+    def reset_clock_watermark(self, reason: str, now_dt: datetime | None = None) -> str:
+        """Admin-only reset of the clock watermark after fixing a wrong Windows clock."""
+        if not reason.strip():
+            raise ValueError("Reason is required to reset the clock watermark.")
+        old_wm = self.get_clock_watermark() or ""
+        new_str = (now_dt or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+        self.settings.set("last_seen_timestamp", new_str)
+        self.log_audit(
+            "admin",
+            "RESET_CLOCK_WATERMARK",
+            "settings",
+            "last_seen_timestamp",
+            old_wm,
+            new_str,
+            reason.strip(),
+        )
+        return new_str
+
     def decide_punch_action(self, emp_id: int, now_dt: datetime | None = None) -> PunchDecision:
         """Determine whether the next punch for emp_id is CHECK IN, CHECK OUT, or BLOCKED."""
         now_dt = now_dt or datetime.now()
@@ -340,6 +403,17 @@ class AttendanceService:
             return PunchDecision(emp_id, "Unknown", "BLOCKED", "Morning", "Employee is inactive or not found.")
         if not emp["consent_given"]:
             return PunchDecision(emp_id, emp["name"], "BLOCKED", "Morning", "Consent not recorded for this employee.")
+
+        rolled_back, watermark = self.check_clock_rollback(now_dt)
+        if rolled_back:
+            return PunchDecision(
+                emp_id=emp_id,
+                emp_name=emp["name"],
+                action="BLOCKED",
+                shift="Morning",
+                message=f"PC clock is behind last seen time ({watermark}). Contact Admin.",
+                clock_rollback=True,
+            )
 
         today_str = now_dt.strftime("%Y-%m-%d")
         # Check for any open check-in today (check_in IS NOT NULL AND check_out IS NULL)
@@ -407,6 +481,18 @@ class AttendanceService:
 
         decision = self.decide_punch_action(emp_id, now_dt)
         if decision.action == "BLOCKED":
+            if decision.clock_rollback:
+                self.record_flagged_attempt("clock_rollback", photo_path, emp_id, score, now_dt=now_dt)
+                return PunchResult(
+                    success=False,
+                    emp_id=emp_id,
+                    emp_name=decision.emp_name,
+                    action="BLOCKED",
+                    shift=decision.shift,
+                    status_color="red",
+                    headline="Clock Tampering Detected",
+                    detail=decision.message,
+                )
             return PunchResult(
                 success=False,
                 emp_id=emp_id,
@@ -439,6 +525,7 @@ class AttendanceService:
                 (emp_id, today_str, decision.shift, time_str, late_min, photo_path, score, now_stamp, now_stamp),
             )
             self.mark_cooldown(emp_id, now_monotonic)
+            self.record_clock_heartbeat(now_dt)
             if late_min > 0:
                 color = "red"
                 headline = f"{decision.emp_name} — CHECK IN (LATE {late_min} min)"
@@ -476,6 +563,7 @@ class AttendanceService:
             (time_str, early_min, photo_path, score, now_stamp, emp_id, today_str, decision.shift),
         )
         self.mark_cooldown(emp_id, now_monotonic)
+        self.record_clock_heartbeat(now_dt)
         if early_min > 0:
             color = "amber"
             headline = f"{decision.emp_name} — CHECK OUT (Early {early_min} min)"
@@ -1034,6 +1122,9 @@ class AttendanceService:
         today_str = today.isoformat()
         info: dict[str, Any] = {"backup_created": None, "photos_purged": 0, "auto_report": None}
 
+        # 0. Advance clock watermark if system clock is valid
+        self.record_clock_heartbeat()
+
         # 1. Daily automatic backup
         last_backup = self.settings.get("last_auto_backup_date", "")
         if last_backup != today_str:
@@ -1070,9 +1161,10 @@ class AttendanceService:
                                 purged += file_count
                 info["photos_purged"] = purged
 
-        # 3. Auto-generate previous month's report on the 1st of each month
-        if today.day == 1 and self.settings.get_bool("auto_monthly_report", True):
-            prev_last = today - timedelta(days=1)
+        # 3. Auto-generate previous month's report on the 1st (or first open day of new month)
+        if self.settings.get_bool("auto_monthly_report", True):
+            first_of_this_month = today.replace(day=1)
+            prev_last = first_of_this_month - timedelta(days=1)
             ym_key = f"{prev_last.year:04d}-{prev_last.month:02d}"
             if self.settings.get("last_auto_report_ym", "") != ym_key:
                 try:
@@ -1087,3 +1179,161 @@ class AttendanceService:
                     logger.exception("Auto monthly report failed: %s", exc)
 
         return info
+
+    def send_pending_monthly_email(
+        self,
+        base_dir: Path,
+        today: date | None = None,
+        send_fn: Any = None,
+        emp_send_fn: Any = None,
+    ) -> bool:
+        """Email previous month's .xlsx report to Admin (and optionally each employee) if enabled."""
+        admin_enabled = self.settings.get_bool("email_reports_enabled", False)
+        emp_enabled = self.settings.get_bool("email_employee_reports_enabled", False)
+        if not admin_enabled and not emp_enabled:
+            return False
+
+        today = today or date.today()
+        prev_last = today.replace(day=1) - timedelta(days=1)
+        ym_key = f"{prev_last.year:04d}-{prev_last.month:02d}"
+        month_name = calendar.month_name[prev_last.month]
+        any_sent = False
+
+        # 1. Admin consolidated report
+        if admin_enabled and self.settings.get("last_emailed_report_ym", "") != ym_key:
+            reports_dir = base_dir / "reports"
+            xlsx_path = reports_dir / f"attendance_{ym_key}.xlsx"
+            if not xlsx_path.exists():
+                self.export_monthly_excel(prev_last.year, prev_last.month, xlsx_path, today=today)
+            staff_count = len(self.list_employees(active_only=True))
+            sender = send_fn or send_monthly_report_email
+            try:
+                sender(self.settings, xlsx_path, prev_last.year, month_name, staff_count)
+                self.settings.set("last_emailed_report_ym", ym_key)
+                any_sent = True
+            except Exception as exc:
+                logger.warning("Could not email monthly report (%s): %s", ym_key, exc)
+
+        # 2. Individual employee reports
+        if emp_enabled and self.settings.get("last_emailed_emp_reports_ym", "") != ym_key:
+            summaries = {s.emp_id: s for s in self.get_monthly_report(prev_last.year, prev_last.month, today=today)}
+            emps = self.list_employees(active_only=True)
+            indiv_dir = base_dir / "reports" / "individual" / ym_key
+            e_sender = emp_send_fn or send_employee_report_email
+            all_ok = True
+            for e in emps:
+                to_addr = (e.get("email") or "").strip()
+                if not to_addr:
+                    continue
+                s = summaries.get(e["id"])
+                if not s:
+                    continue
+                safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in e["name"]).strip("_")
+                emp_xlsx = indiv_dir / f"attendance_{safe_name}_{ym_key}.xlsx"
+                self.export_employee_monthly_excel(e["id"], prev_last.year, prev_last.month, emp_xlsx, today=today)
+                summary_txt = (
+                    f"Summary for {month_name} {prev_last.year}:\n"
+                    f"- Present Days: {s.present_days}\n"
+                    f"- Late Entries: {s.late_entries}\n"
+                    f"- Early Leaves: {s.early_leaving_count}\n"
+                    f"- Missing Check-Outs: {s.missing_checkouts}\n"
+                    f"- Marked Leaves: {s.marked_leaves}\n"
+                    f"- Unmarked Absences: {s.unmarked_absences}\n"
+                    f"- Total Hours: {s.total_hours:.2f}"
+                )
+                try:
+                    e_sender(self.settings, to_addr, e["name"], emp_xlsx, prev_last.year, month_name, summary_txt)
+                    any_sent = True
+                except Exception as exc:
+                    all_ok = False
+                    logger.warning("Could not email individual report to %s (%s): %s", e["name"], to_addr, exc)
+            if all_ok:
+                self.settings.set("last_emailed_emp_reports_ym", ym_key)
+
+        return any_sent
+
+    def export_employee_monthly_excel(
+        self,
+        emp_id: int,
+        year: int,
+        month: int,
+        out_path: str | Path,
+        today: date | None = None,
+    ) -> Path:
+        """Export an individual employee's monthly summary + day-by-day attendance to .xlsx."""
+        emp = self.get_employee(emp_id)
+        if not emp:
+            raise ValueError(f"Employee #{emp_id} not found.")
+        summaries = [s for s in self.get_monthly_report(year, month, today=today) if s.emp_id == emp_id]
+        details = self.get_employee_month_detail(emp_id, year, month)
+
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        assert ws is not None
+        ws.title = f"{year}-{month:02d}"
+
+        clinic = self.settings.get("clinic_name", "Clinic")
+        month_name = calendar.month_name[month]
+        ws.merge_cells("A1:H1")
+        ws["A1"] = f"{clinic} — {emp['name']} ({month_name} {year})"
+        ws["A1"].font = Font(size=13, bold=True, color="1B365D")
+        ws["A1"].alignment = Alignment(horizontal="center")
+
+        if summaries:
+            s = summaries[0]
+            ws["A3"] = "Present Days"
+            ws["B3"] = s.present_days
+            ws["C3"] = "Late Entries"
+            ws["D3"] = s.late_entries
+            ws["E3"] = "Marked Leaves"
+            ws["F3"] = s.marked_leaves
+            ws["G3"] = "Total Hours"
+            ws["H3"] = round(s.total_hours, 2)
+            for cell_ref in ("A3", "C3", "E3", "G3"):
+                ws[cell_ref].font = Font(bold=True)
+
+        headers = ["Date", "Day", "Morning In", "Morning Out", "Evening In", "Evening Out", "Source", "Status"]
+        header_row = 5
+        header_fill = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True)
+        for col_idx, h in enumerate(headers, start=1):
+            c = ws.cell(row=header_row, column=col_idx, value=h)
+            c.fill = header_fill
+            c.font = header_font
+            c.alignment = Alignment(horizontal="center")
+
+        for r_offset, d in enumerate(details, start=1):
+            r = header_row + r_offset
+            ws.cell(row=r, column=1, value=d["date"])
+            ws.cell(row=r, column=2, value=d["day"])
+            ws.cell(row=r, column=3, value=d["m_in"])
+            ws.cell(row=r, column=4, value=d["m_out"])
+            ws.cell(row=r, column=5, value=d["e_in"])
+            ws.cell(row=r, column=6, value=d["e_out"])
+            ws.cell(row=r, column=7, value=d["source"])
+            ws.cell(row=r, column=8, value=d["status"])
+
+        for col_idx in range(1, 9):
+            col_letter = openpyxl.utils.get_column_letter(col_idx)
+            ws.column_dimensions[col_letter].width = 16 if col_idx != 8 else 22
+
+        wb.save(out)
+        return out
+
+    def send_pending_monthly_email_async(self, base_dir: Path) -> None:
+        """Run send_pending_monthly_email in a daemon thread so startup never blocks when offline."""
+        if (
+            not self.settings.get_bool("email_reports_enabled", False)
+            and not self.settings.get_bool("email_employee_reports_enabled", False)
+        ):
+            return
+        t = threading.Thread(
+            target=self.send_pending_monthly_email,
+            args=(base_dir,),
+            daemon=True,
+            name="MonthlyEmailWorker",
+        )
+        t.start()

@@ -95,6 +95,7 @@ def main() -> int:
         attendance_svc = AttendanceService(db, settings)
         maint = attendance_svc.run_startup_maintenance(base_dir)
         logger.info("Startup maintenance: %s", maint)
+        attendance_svc.send_pending_monthly_email_async(base_dir)
 
         face_engine = FaceEngine(base_dir / "models")
         gallery = FaceGallery(db)

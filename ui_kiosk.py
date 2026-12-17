@@ -270,6 +270,7 @@ class KioskWindow:
         self.root.after(1000, self._update_clock)
 
     def _refresh_board(self) -> None:
+        self.attendance_svc.record_clock_heartbeat()
         self._refresh_board_now()
         self.root.after(30_000, self._refresh_board)
 
@@ -357,7 +358,20 @@ class KioskWindow:
         assert ev.emp_id is not None
         decision = self.attendance_svc.decide_punch_action(ev.emp_id)
         if decision.action == "BLOCKED":
-            self._show_result_banner("amber", f"{decision.emp_name} — Notice", decision.message, duration_ms=5000)
+            if decision.clock_rollback:
+                snap_path = ""
+                if ev.frame_bgr is not None:
+                    snap_path = save_punch_snapshot(
+                        self.base_dir,
+                        ev.frame_bgr,
+                        f"emp{ev.emp_id}",
+                        "CLOCK_ROLLBACK",
+                        ev.score,
+                    )
+                self.attendance_svc.record_flagged_attempt("clock_rollback", snap_path, ev.emp_id, ev.score)
+                self._show_result_banner("red", "Clock Tampering Detected", decision.message, duration_ms=6000)
+            else:
+                self._show_result_banner("amber", f"{decision.emp_name} — Notice", decision.message, duration_ms=5000)
             return
 
         self.camera.set_recognition_paused(True)

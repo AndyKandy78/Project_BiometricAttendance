@@ -245,3 +245,160 @@ def test_face_pipeline_matching_consensus_and_liveness(app_ctx):
     assert live_challenge.update(make_face(180.0, 0.0), now=live_challenge.started_at + 0.1) == "PENDING"
     assert live_challenge.update(make_face(172.0, 1.5), now=live_challenge.started_at + 0.2) == "PENDING"
     assert live_challenge.update(make_face(160.0, 2.0), now=live_challenge.started_at + 0.3) == "PASSED"
+
+
+def test_clock_rollback_detection_blocks_and_flags(app_ctx):
+    _, db, _, svc = app_ctx
+    eid = svc.add_employee("Kiran Rao", "2026-01-01", "Both", "", consent_given=True)
+
+    # Heartbeat at 10:30:00 sets watermark
+    assert svc.record_clock_heartbeat(datetime(2026, 6, 15, 10, 30, 0))
+    assert svc.get_clock_watermark() == "2026-06-15 10:30:00"
+
+    # Minor 30s drift (within 60s tolerance) is still allowed
+    rolled, _ = svc.check_clock_rollback(datetime(2026, 6, 15, 10, 29, 30))
+    assert not rolled
+
+    # Same-day rollback > 60s (e.g. 10:30 -> 09:55 to fake on-time arrival) is blocked & flagged
+    fake_time = datetime(2026, 6, 15, 9, 55, 0)
+    assert not svc.record_clock_heartbeat(fake_time)
+    decision = svc.decide_punch_action(eid, now_dt=fake_time)
+    assert decision.action == "BLOCKED"
+    assert decision.clock_rollback
+
+    res = svc.record_face_punch(eid, "tamper.jpg", 0.72, now_dt=fake_time, now_monotonic=50.0)
+    assert not res.success
+    assert res.action == "BLOCKED"
+    assert res.status_color == "red"
+
+    flagged = db.query_all("SELECT * FROM flagged_attempts WHERE reason = 'clock_rollback'")
+    assert len(flagged) == 1
+    assert flagged[0]["best_emp_id"] == eid
+
+    # Previous-day rollback is also blocked
+    prev_day = datetime(2026, 6, 14, 10, 0, 0)
+    assert svc.decide_punch_action(eid, now_dt=prev_day).clock_rollback
+
+    # Admin resets watermark after fixing clock -> punching works again
+    svc.reset_clock_watermark("Fixed wrong future clock", now_dt=datetime(2026, 6, 15, 10, 35, 0))
+    ok_res = svc.record_face_punch(eid, "ok.jpg", 0.75, now_dt=datetime(2026, 6, 15, 10, 36, 0), now_monotonic=200.0)
+    assert ok_res.success
+    assert ok_res.action == "CHECK IN"
+    assert ok_res.late_min == 36
+
+
+def test_monthly_email_report_trigger_and_attachment(app_ctx, monkeypatch):
+    tmp_path, _, settings, svc = app_ctx
+    svc.add_employee("Priya Verma", "2026-01-01", "Both", "", consent_given=True)
+
+    # Disabled by default -> does not send
+    sent_calls = []
+    assert not svc.send_pending_monthly_email(
+        tmp_path,
+        today=date(2026, 7, 1),
+        send_fn=lambda *a: sent_calls.append(a),
+    )
+    assert sent_calls == []
+
+    # Enable & configure SMTP settings
+    settings.set("email_reports_enabled", True)
+    settings.set("smtp_user", "clinic@gmail.com")
+    settings.set("smtp_password", "abcd efgh ijkl mnop")
+    settings.set("admin_email", "admin@clinic.com")
+
+    # Mock smtplib.SMTP so we verify full emailer.send_monthly_report_email end-to-end
+    captured_msgs = []
+
+    class DummySMTP:
+        def __init__(self, host, port, timeout=15):
+            self.host = host
+            self.port = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            assert user == "clinic@gmail.com"
+
+        def send_message(self, msg):
+            captured_msgs.append(msg)
+
+    import emailer
+    monkeypatch.setattr(emailer.smtplib, "SMTP", DummySMTP)
+
+    # Run on July 1 -> generates & emails June 2026 report
+    assert svc.send_pending_monthly_email(tmp_path, today=date(2026, 7, 1))
+    assert len(captured_msgs) == 1
+    msg = captured_msgs[0]
+    assert "June 2026" in msg["Subject"]
+    assert msg["To"] == "admin@clinic.com"
+    attachments = list(msg.iter_attachments())
+    assert len(attachments) == 1
+    assert attachments[0].get_filename() == "attendance_2026-06.xlsx"
+
+    # Running again in July does NOT duplicate the email
+    assert not svc.send_pending_monthly_email(tmp_path, today=date(2026, 7, 2))
+    assert len(captured_msgs) == 1
+
+
+def test_individual_employee_monthly_email_reports(app_ctx, monkeypatch):
+    tmp_path, _, settings, svc = app_ctx
+    e1 = svc.add_employee("Priya Verma", "2026-01-01", "Both", "", consent_given=True, email="priya@clinic.com")
+    svc.add_employee("No Email Staff", "2026-01-01", "Both", "", consent_given=True, email="")
+    svc.record_face_punch(e1, "p.jpg", 0.7, datetime(2026, 6, 10, 10, 0, 0), now_monotonic=10.0)
+
+    settings.set("email_employee_reports_enabled", True)
+    settings.set("smtp_user", "clinic@gmail.com")
+    settings.set("smtp_password", "abcd efgh ijkl mnop")
+
+    captured_msgs = []
+
+    class DummySMTP:
+        def __init__(self, host, port, timeout=15):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, msg):
+            captured_msgs.append(msg)
+
+    import emailer
+    monkeypatch.setattr(emailer.smtplib, "SMTP", DummySMTP)
+
+    assert svc.send_pending_monthly_email(tmp_path, today=date(2026, 7, 1))
+    assert len(captured_msgs) == 1
+    msg = captured_msgs[0]
+    assert msg["To"] == "priya@clinic.com"
+    assert "Priya Verma" in msg.get_body(preferencelist=("plain",)).get_content()
+    attachments = list(msg.iter_attachments())
+    assert len(attachments) == 1
+    assert attachments[0].get_filename() == "attendance_Priya_Verma_2026-06.xlsx"
+
+    # Second run in same month does not resend
+    assert not svc.send_pending_monthly_email(tmp_path, today=date(2026, 7, 2))
+    assert len(captured_msgs) == 1
+
+
+
